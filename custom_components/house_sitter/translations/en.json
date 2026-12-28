@@ -1,0 +1,13 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "House Sitter",
+        "description": "This adds a House Sitter page to the left menu. Choose your lights, TVs, doors and cameras there."
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "House Sitter is already set up."
+    }
+  }
+}
