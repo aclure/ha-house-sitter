@@ -1,0 +1,313 @@
+// The Vacation Mode page in the left menu.
+const LS = ["light", "switch"];
+const ent = (domain, multiple = false) => ({ entity: { multiple, filter: { domain } } });
+const num = (min, max, unit) => ({ number: { min, max, mode: "box", unit_of_measurement: unit } });
+const clock = { time: { no_second: true } };
+
+const SECTIONS = [
+  {
+    key: "lights", icon: "mdi:lightbulb-group", title: "Lights",
+    text: "After dark, indoor lights go on and off at random. At bedtime everything goes off one by one.",
+    form: [
+      ["indoor", "Indoor lights", ent(LS, true)],
+      ["outdoor", "Outdoor lights", ent(LS, true), "Stay on from dark until bedtime"],
+      ["max_on", "Most indoor lights on at once", num(1, 20)],
+      ["chance", "Chance of a change every 10 minutes", num(5, 100, "%")],
+      ["follow_tv", "Go off after the last TV", { boolean: {} }, "If you have no TV below, the bedtime is used"],
+      ["bedtime", "Earliest bedtime", clock],
+      ["bedtime_window", "Bedtime varies by up to", num(0, 180, "min")],
+    ],
+  },
+  {
+    key: "tv", icon: "mdi:television", title: "TVs",
+    text: "Turns a TV on in the morning, changes what's on during the day and turns it off at night.",
+    add: "Add a TV", main: "remote",
+    fresh: { things: [], start: "10:00:00", start_window: 60, stop: "22:00:00", stop_window: 60, change_every: 30 },
+    item: [
+      ["remote", "TV remote", ent("remote")],
+      ["things", "Things to play", { text: { multiple: true } }, "Video links or app names. One is picked at random each time"],
+      ["start", "Earliest time on", clock],
+      ["start_window", "Time on varies by up to", num(0, 180, "min")],
+      ["stop", "Earliest time off", clock],
+      ["stop_window", "Time off varies by up to", num(0, 180, "min")],
+      ["change_every", "Change about every", num(5, 240, "min")],
+    ],
+  },
+  {
+    key: "doors", icon: "mdi:lock", title: "Doors",
+    text: "Locks these doors when Vacation Mode starts, and again whenever one is left unlocked.",
+    add: "Add a door", main: "lock", fresh: { sensor: null },
+    item: [
+      ["lock", "Lock", ent("lock")],
+      ["sensor", "Door sensor (optional)", ent("binary_sensor"), "The lock is left alone while this shows the door open"],
+    ],
+    form: [
+      ["delay", "Lock after", num(1, 60, "min")],
+      ["retry", "If it doesn't lock, try again every", num(5, 240, "min")],
+    ],
+  },
+  {
+    key: "cameras", icon: "mdi:cctv", title: "Cameras",
+    text: "Takes a picture when something moves and notifies you. With an AI, you only hear about things worth checking.",
+    add: "Add a camera", main: "camera", fresh: { sensors: [], note: "" },
+    item: [
+      ["camera", "Camera", ent("camera")],
+      ["sensors", "Its motion or person sensors", ent("binary_sensor", true)],
+      ["note", "Hint for the AI (optional)", { text: {} }],
+    ],
+    form: [
+      ["ai_task", "AI that checks the pictures (optional)", ent("ai_task"), "Pictures are sent to this AI. A local one keeps them at home"],
+      ["cooldown", "Wait between alerts from one camera", num(0, 60, "min")],
+    ],
+  },
+  {
+    key: "home", icon: "mdi:home-heart", title: "Welcome home",
+    text: "Turns Vacation Mode off when all of these people are home.",
+    form: [["people", "People", ent("person", true)]],
+  },
+  {
+    key: "arrival", icon: "mdi:car-arrow-right", title: "Arrival lights",
+    text: "After dark, turns lights on when someone gets close to home. This works even when Vacation Mode is off.",
+    form: [
+      ["people", "People", ent("person", true)],
+      ["lights", "Lights", ent(LS, true)],
+      ["distance", "Distance from home", (hass) => ({ number: { min: 0.1, max: 50, step: 0.1, mode: "box", unit_of_measurement: hass.config.unit_system.length } })],
+    ],
+  },
+];
+
+const CSS = `
+:host{display:block;min-height:100vh;background:var(--primary-background-color);color:var(--primary-text-color)}
+.bar{position:sticky;top:0;z-index:4;display:flex;align-items:center;gap:8px;height:56px;padding:0 12px;background:var(--app-header-background-color,var(--primary-color));color:var(--app-header-text-color,#fff);font-size:20px}
+.bar span{flex:1}
+main{max-width:760px;margin:0 auto;padding:16px 16px 96px;display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
+section{background:var(--card-background-color);border:1px solid var(--divider-color);border-radius:12px;padding:16px}
+.top{display:flex;align-items:center;gap:12px}
+.top ha-icon{color:var(--primary-color)}
+.top h2{flex:1;margin:0;font-size:18px;font-weight:500}
+p{margin:6px 0 14px;color:var(--secondary-text-color);line-height:1.4}
+.item{border:1px solid var(--divider-color);border-radius:8px;padding:12px;margin-bottom:12px}
+button{font:inherit;cursor:pointer;border-radius:18px;padding:8px 16px;border:1px solid var(--divider-color);background:none;color:var(--primary-color)}
+button.main{background:var(--primary-color);color:var(--text-primary-color,#fff);border-color:transparent}
+button.red{color:var(--error-color);margin-top:10px}
+button:disabled{opacity:.5;cursor:default}
+.add{margin-bottom:14px}
+.off{opacity:.55}
+ul{list-style:none;margin:8px 0 0;padding:0;max-height:260px;overflow:auto}
+li{display:flex;gap:12px;padding:5px 0}
+li time{flex:0 0 118px;color:var(--secondary-text-color)}
+h3{margin:14px 0 0;font-size:14px;font-weight:500}
+.save{position:fixed;left:0;right:0;bottom:0;z-index:5;display:flex;justify-content:center;align-items:center;gap:12px;padding:12px;background:var(--card-background-color);border-top:1px solid var(--divider-color)}
+.save[hidden]{display:none}
+.err{color:var(--error-color)}
+`;
+
+// Home Assistant loads its form parts only when needed, so ask for them.
+async function loadForm() {
+  if (customElements.get("ha-form") && customElements.get("ha-selector")) return;
+  if (!window.loadCardHelpers) {
+    await customElements.whenDefined("partial-panel-resolver");
+    const resolver = document.createElement("partial-panel-resolver");
+    const routes = resolver._getRoutes ? resolver._getRoutes([{ component_name: "lovelace", url_path: "x" }]) : resolver.getRoutes([{ component_name: "lovelace", url_path: "x" }]);
+    await routes?.routes?.x?.load?.();
+  }
+  const helpers = await window.loadCardHelpers();
+  const card = await helpers.createCardElement({ type: "button" });
+  await customElements.whenDefined(card.localName);
+  await card.constructor.getConfigElement();
+  await customElements.whenDefined("ha-form");
+}
+
+const el = (tag, props = {}, ...kids) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...kids);
+  return node;
+};
+const copy = (value) => JSON.parse(JSON.stringify(value));
+
+class VacationModePanel extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._forms = [];
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    for (const form of this._forms) form.hass = hass;
+    if (this._menu) this._menu.hass = hass;
+    this._start();
+  }
+
+  set narrow(value) {
+    this._narrow = value;
+    if (this._menu) this._menu.narrow = value;
+  }
+
+  connectedCallback() {
+    this._start();
+  }
+
+  disconnectedCallback() {
+    this._unsub?.then((stop) => stop()).catch(() => {});
+    this._unsub = undefined;
+  }
+
+  _start() {
+    if (this._unsub || !this._hass || !this.isConnected) return;
+    this._unsub = this._hass.connection.subscribeMessage((data) => this._update(data), { type: "vacation_mode/subscribe" });
+    this._unsub.catch((err) => {
+      this.shadowRoot.replaceChildren(el("style", { textContent: CSS }), el("main", {}, el("p", { className: "err", textContent: err.message || "Vacation Mode is not running." })));
+    });
+  }
+
+  async _update(data) {
+    this._data = data;
+    if (!this._settings) {
+      this._settings = copy(data.settings);
+      await loadForm().catch((err) => console.error("Vacation Mode: form parts did not load", err));
+      this._build();
+    }
+    this._status();
+  }
+
+  _build() {
+    this._forms = [];
+    this._menu = Object.assign(document.createElement("ha-menu-button"), { hass: this._hass, narrow: this._narrow });
+    this._power = this._toggle(false, (on) => this._setActive(on), "Vacation Mode");
+    this._state = el("p");
+    this._lists = el("div");
+    const status = el("section", {}, this._top("mdi:palm-tree", "Vacation Mode", this._power), this._state, this._lists);
+
+    this._error = el("span", { className: "err" });
+    this._saveButton = el("button", { className: "main", textContent: "Save", onclick: () => this._save() });
+    this._bar = el("div", { className: "save", hidden: true }, this._error,
+      el("button", { textContent: "Undo changes", onclick: () => this._undo() }), this._saveButton);
+
+    const services = Object.keys(this._hass.services.notify || {}).filter((name) => !["send_message", "persistent_notification"].includes(name)).sort();
+    const notify = el("section", {}, this._top("mdi:bell", "Notifications"),
+      el("p", { textContent: "Who hears about doors and cameras." }),
+      services.length ? this._form([["notify", "Send to", { select: { multiple: true, mode: "list", options: services } }]], this._settings)
+        : el("p", { textContent: "No phone found yet. Install the Home Assistant app on your phone and sign in, then reload this page." }));
+
+    this.shadowRoot.replaceChildren(
+      el("style", { textContent: CSS }),
+      el("div", { className: "bar" }, this._menu, el("span", { textContent: "Vacation Mode" })),
+      el("main", {}, status, ...SECTIONS.map((section) => this._section(section)), notify),
+      this._bar,
+    );
+  }
+
+  _top(icon, title, control) {
+    const picture = document.createElement("ha-icon");
+    picture.icon = icon;
+    return el("div", { className: "top" }, picture, el("h2", { textContent: title }), ...(control ? [control] : []));
+  }
+
+  _toggle(checked, changed, label) {
+    const toggle = document.createElement("ha-switch");
+    toggle.checked = checked;
+    toggle.setAttribute("aria-label", label);
+    toggle.addEventListener("change", () => changed(toggle.checked));
+    return toggle;
+  }
+
+  _section(section) {
+    const conf = this._settings[section.key];
+    const body = el("div", { className: conf.enabled ? "" : "off" });
+    const toggle = this._toggle(conf.enabled, (on) => {
+      conf.enabled = on;
+      body.className = on ? "" : "off";
+      this._changed();
+    }, section.title);
+    if (section.item) {
+      const list = el("div");
+      const draw = () => list.replaceChildren(...conf.items.map((item, index) => el("div", { className: "item" },
+        this._form(section.item, item),
+        el("button", { className: "red", textContent: "Remove", onclick: () => { conf.items.splice(index, 1); draw(); this._changed(); } }))));
+      draw();
+      body.append(list, el("button", { className: "add", textContent: section.add, onclick: () => { conf.items.push(copy(section.fresh)); draw(); this._changed(); } }));
+    }
+    if (section.form) body.append(this._form(section.form, conf));
+    return el("section", {}, this._top(section.icon, section.title, toggle), el("p", { textContent: section.text }), body);
+  }
+
+  _form(fields, target) {
+    const form = document.createElement("ha-form");
+    form.hass = this._hass;
+    form.schema = fields.map(([name, , selector]) => ({ name, selector: typeof selector === "function" ? selector(this._hass) : selector }));
+    form.computeLabel = (field) => fields.find(([name]) => name === field.name)[1];
+    form.computeHelper = (field) => fields.find(([name]) => name === field.name)[3];
+    form.data = Object.fromEntries(fields.map(([name]) => [name, target[name] ?? undefined]));
+    form.addEventListener("value-changed", (event) => {
+      event.stopPropagation();
+      form.data = event.detail.value;
+      for (const [name] of fields) target[name] = event.detail.value[name] ?? null;
+      this._changed();
+    });
+    this._forms.push(form);
+    return form;
+  }
+
+  _changed() {
+    this._bar.hidden = false;
+    this._error.textContent = "";
+  }
+
+  _undo() {
+    this._settings = copy(this._data.settings);
+    this._build();
+    this._status();
+  }
+
+  async _save() {
+    const settings = copy(this._settings);
+    for (const section of SECTIONS) {
+      if (!section.item) continue;
+      if (settings[section.key].items.some((item) => !item[section.main])) {
+        this._error.textContent = `${section.title}: choose a ${section.key === "tv" ? "TV" : section.main} or remove the empty box.`;
+        return;
+      }
+    }
+    // An emptied box means "use the default".
+    const clean = (value) => {
+      if (Array.isArray(value)) return value.map(clean);
+      if (!value || typeof value !== "object") return value;
+      return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== null && v !== "").map(([k, v]) => [k, clean(v)]));
+    };
+    this._saveButton.disabled = true;
+    try {
+      await this._hass.callWS({ type: "vacation_mode/save", settings: clean(settings) });
+      this._undo();
+    } catch (err) {
+      this._error.textContent = err.message || "Could not save.";
+    } finally {
+      this._saveButton.disabled = false;
+    }
+  }
+
+  async _setActive(on) {
+    const id = Object.values(this._hass.entities).find((entity) => entity.platform === "vacation_mode")?.entity_id;
+    try {
+      await this._hass.callService("switch", on ? "turn_on" : "turn_off", { entity_id: id });
+    } catch (err) {
+      this._status();
+    }
+  }
+
+  _status() {
+    if (!this._power) return;
+    const { active, since, plan, log } = this._data;
+    const lang = this._hass.locale?.language;
+    const at = (iso, style) => new Date(iso).toLocaleString(lang, style);
+    this._power.checked = active;
+    this._state.textContent = active ? `On since ${at(since, { dateStyle: "medium", timeStyle: "short" })}` : "Off. Turn it on when you leave.";
+    const rows = (title, items, style) => items.length ? [el("h3", { textContent: title }), el("ul", {}, ...items.map((row) =>
+      el("li", {}, el("time", { textContent: at(row.time, style) }), el("span", { textContent: row.text }))))] : [];
+    this._lists.replaceChildren(
+      ...rows(active ? "Today's plan" : "Today's plan, if it were on", plan, { timeStyle: "short" }),
+      ...rows("Recent activity", log, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }));
+  }
+}
+
+if (!customElements.get("vacation-mode-panel")) customElements.define("vacation-mode-panel", VacationModePanel);
