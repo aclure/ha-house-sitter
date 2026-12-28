@@ -3,6 +3,7 @@ const LS = ["light", "switch"];
 const ent = (domain, multiple = false) => ({ entity: { multiple, filter: { domain } } });
 const num = (min, max, unit) => ({ number: { min, max, mode: "box", unit_of_measurement: unit } });
 const clock = { time: { no_second: true } };
+const byDay = (tv) => !tv.night_after;
 
 const SECTIONS = [
   {
@@ -20,17 +21,20 @@ const SECTIONS = [
   },
   {
     key: "tv", icon: "mdi:television", title: "TVs",
-    text: "Turns a TV on in the morning, changes what's on during the day and turns it off at night.",
+    text: "Turns a TV on in the morning, changes what's on during the day and turns it off at night. Another TV can take over until morning.",
     add: "Add a TV", main: "remote",
-    fresh: { things: [], start: "10:00:00", start_window: 60, stop: "22:00:00", stop_window: 60, change_every: 30 },
+    fresh: { things: [], start: "10:00:00", start_window: 60, stop: "22:00:00", stop_window: 60, change_every: 30, night_after: null, change_for: 120, wake: null },
     item: [
       ["remote", "TV remote", ent("remote")],
-      ["things", "Things to play", { text: { multiple: true } }, "Video links or app names. One is picked at random each time"],
-      ["start", "Earliest time on", clock],
-      ["start_window", "Time on varies by up to", num(0, 180, "min")],
-      ["stop", "Earliest time off", clock],
-      ["stop_window", "Time off varies by up to", num(0, 180, "min")],
+      ["things", "Things to play", { text: { multiple: true } }, "Links, such as a video or https://www.youtube.com. One is picked at random each time"],
+      ["night_after", "On all night, after this TV (optional)", ent("remote"), "Comes on when that TV goes off and stays on until morning. That TV must be on this list too"],
+      ["start", "Earliest time on", clock, "", byDay],
+      ["start_window", "Time on varies by up to", num(0, 180, "min"), "", byDay],
+      ["stop", "Earliest time off", clock, "", byDay],
+      ["stop_window", "Time off varies by up to", num(0, 180, "min"), "", byDay],
       ["change_every", "Change about every", num(5, 240, "min")],
+      ["change_for", "Stop changing after at most", num(10, 720, "min"), "Then it stays on what it is showing", (tv) => tv.night_after],
+      ["wake", "Wake it with (optional)", ent(["button", "script"]), "Only for a TV that can't be turned on while it sleeps, for example a Wake on LAN button"],
     ],
   },
   {
@@ -235,7 +239,9 @@ class HouseSitterPanel extends HTMLElement {
   _form(fields, target) {
     const form = document.createElement("ha-form");
     form.hass = this._hass;
-    form.schema = fields.map(([name, , selector]) => ({ name, selector: typeof selector === "function" ? selector(this._hass) : selector }));
+    const schema = () => fields.filter((field) => !field[4] || field[4](target))
+      .map(([name, , selector]) => ({ name, selector: typeof selector === "function" ? selector(this._hass) : selector }));
+    form.schema = schema();
     form.computeLabel = (field) => fields.find(([name]) => name === field.name)[1];
     form.computeHelper = (field) => fields.find(([name]) => name === field.name)[3];
     form.data = Object.fromEntries(fields.map(([name]) => [name, target[name] ?? undefined]));
@@ -243,6 +249,7 @@ class HouseSitterPanel extends HTMLElement {
       event.stopPropagation();
       form.data = event.detail.value;
       for (const [name] of fields) target[name] = event.detail.value[name] ?? null;
+      if (fields.some((field) => field[4])) form.schema = schema();
       this._changed();
     });
     this._forms.push(form);
