@@ -1,0 +1,507 @@
+"""What House Sitter does while it is on."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from collections.abc import Callable, Coroutine
+from datetime import date, datetime, time, timedelta
+import logging
+import random
+from typing import Any
+
+from homeassistant.const import (
+    STATE_HOME,
+    STATE_ON,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+    UnitOfLength,
+)
+from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import (
+    async_track_state_change_event,
+    async_track_time_change,
+)
+from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
+from homeassistant.util.location import distance as location_distance
+from homeassistant.util.unit_conversion import DistanceConverter
+
+from .const import DOMAIN, SETTINGS_SCHEMA, STORAGE_KEY, STORAGE_VERSION
+
+_LOGGER = logging.getLogger(__name__)
+
+SIGNAL_UPDATE = f"{DOMAIN}_update"
+LOCK_TIMEOUT = 90
+TV_WAKE_SECONDS = 15
+
+AI_STRUCTURE = {
+    "level": {
+        "description": "Threat level",
+        "required": True,
+        "selector": {"select": {"options": ["none", "low", "medium", "high"]}},
+    },
+    "summary": {
+        "description": "What is visible and where, in one or two sentences",
+        "required": True,
+        "selector": {"text": {}},
+    },
+}
+
+
+class HouseSitterEngine:
+    """Runs the lights, TVs, doors and cameras."""
+
+    def __init__(self, hass: HomeAssistant, seed: str) -> None:
+        """Set up empty state. Call async_load next."""
+        self.hass = hass
+        self.settings: dict[str, Any] = SETTINGS_SCHEMA({})
+        self.active = False
+        self.since: datetime | None = None
+        self.log: deque[dict[str, str]] = deque(maxlen=50)
+        self._seed = seed
+        self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, STORAGE_KEY)
+        self._unsubs: list[Callable[[], None]] = []
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._reset()
+
+    def _reset(self) -> None:
+        self._was_dark: bool | None = None
+        self._outdoor_done: date | None = None
+        self._tv_started: dict[str, date] = {}
+        self._tv_stopped: dict[str, date] = {}
+        self._tv_next: dict[str, datetime] = {}
+        self._door_tried: dict[str, datetime] = {}
+        self._door_told: dict[str, str] = {}
+        self._door_busy: set[str] = set()
+        self._camera_last: dict[str, datetime] = {}
+
+    # ---- loading, saving, on and off -------------------------------------
+
+    async def async_load(self) -> None:
+        """Read the settings and start listening."""
+        data = await self._store.async_load() or {}
+        self.settings = SETTINGS_SCHEMA(data.get("settings", {}))
+        self.active = bool(data.get("active"))
+        self.since = dt_util.parse_datetime(data.get("since") or "")
+        self._listen()
+
+    async def _async_save(self) -> None:
+        await self._store.async_save(
+            {
+                "settings": self.settings,
+                "active": self.active,
+                "since": self.since.isoformat() if self.since else None,
+            }
+        )
+
+    async def async_set_settings(self, settings: dict[str, Any]) -> None:
+        """Validate and save new settings. They apply at once."""
+        self.settings = SETTINGS_SCHEMA(settings)
+        await self._async_save()
+        self._listen()
+        async_dispatcher_send(self.hass, SIGNAL_UPDATE)
+
+    async def async_set_active(self, active: bool, why: str = "") -> None:
+        """Turn House Sitter on or off."""
+        if active == self.active:
+            return
+        self.active = active
+        self.since = dt_util.utcnow() if active else None
+        self._cancel_tasks()
+        self._reset()
+        self._note("House Sitter turned " + ("on" if active else "off") + why)
+        await self._async_save()
+        async_dispatcher_send(self.hass, SIGNAL_UPDATE)
+
+    @callback
+    def async_unload(self) -> None:
+        """Stop everything."""
+        for unsub in self._unsubs:
+            unsub()
+        self._unsubs.clear()
+        self._cancel_tasks()
+
+    def _cancel_tasks(self) -> None:
+        current = asyncio.current_task()
+        for task in list(self._tasks):
+            if task is not current:
+                task.cancel()
+
+    def _listen(self) -> None:
+        for unsub in self._unsubs:
+            unsub()
+        self._unsubs = [
+            async_track_time_change(self.hass, self._async_minute, second=0)
+        ]
+        cameras = self.settings["cameras"]["items"]
+        if sensors := {s for item in cameras for s in item["sensors"]}:
+            self._unsubs.append(
+                async_track_state_change_event(
+                    self.hass, list(sensors), self._camera_sensor
+                )
+            )
+        people = {
+            *self.settings["home"]["people"],
+            *self.settings["arrival"]["people"],
+        }
+        if people:
+            self._unsubs.append(
+                async_track_state_change_event(
+                    self.hass, list(people), self._person_changed
+                )
+            )
+
+    # ---- small helpers ----------------------------------------------------
+
+    def _note(self, text: str) -> None:
+        self.log.appendleft({"time": dt_util.utcnow().isoformat(), "text": text})
+        _LOGGER.debug(text)
+        async_dispatcher_send(self.hass, SIGNAL_UPDATE)
+
+    def _name(self, entity_id: str) -> str:
+        state = self.hass.states.get(entity_id)
+        return state.name if state else entity_id
+
+    def _on(self, entity_ids: list[str]) -> list[str]:
+        return [e for e in entity_ids if self.hass.states.is_state(e, STATE_ON)]
+
+    def _run(self, job: Coroutine[Any, Any, None]) -> None:
+        task = self.hass.async_create_background_task(job, f"{DOMAIN} job")
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _call(self, service: str, data: dict[str, Any], **kwargs: Any) -> Any:
+        """Call an action. A failure is noted and never stops the rest."""
+        domain, name = service.split(".", 1)
+        try:
+            return await self.hass.services.async_call(
+                domain, name, data, blocking=True, **kwargs
+            )
+        except Exception as err:  # noqa: BLE001 - any integration may fail
+            _LOGGER.warning("%s failed: %s", service, err)
+            self._note(f"{service} failed: {err}")
+            return None
+
+    async def _notify(self, message: str, image: str | None = None) -> None:
+        for target in self.settings["notify"]:
+            data: dict[str, Any] = {"title": "House Sitter", "message": message}
+            if image and target.startswith("mobile_app_"):
+                data["data"] = {"image": image}
+            await self._call(f"notify.{target}", data)
+
+    def _dark(self) -> bool:
+        return self.hass.states.is_state("sun.sun", "below_horizon")
+
+    def _at(self, day: date, clock: str, window: int, salt: str) -> datetime:
+        """A time that varies from day to day, but survives a restart."""
+        rng = random.Random(f"{self._seed}|{day}|{salt}")
+        base = datetime.combine(
+            day, time.fromisoformat(clock), dt_util.get_default_time_zone()
+        )
+        late = datetime.combine(day, time(23, 45), dt_util.get_default_time_zone())
+        return max(base, min(base + timedelta(minutes=rng.uniform(0, window)), late))
+
+    def tv_times(self, tv: dict[str, Any], day: date) -> tuple[datetime, datetime]:
+        """When a TV goes on and off on a day."""
+        on_at = self._at(day, tv["start"], tv["start_window"], tv["remote"] + "on")
+        off_at = self._at(day, tv["stop"], tv["stop_window"], tv["remote"] + "off")
+        return on_at, max(on_at, off_at)
+
+    def bedtime(self, day: date) -> datetime:
+        """When the lights start going off on a day."""
+        lights, tvs = self.settings["lights"], self.settings["tv"]
+        if lights["follow_tv"] and tvs["enabled"] and tvs["items"]:
+            last = max(self.tv_times(tv, day)[1] for tv in tvs["items"])
+            return last + timedelta(minutes=2)
+        return self._at(day, lights["bedtime"], lights["bedtime_window"], "bedtime")
+
+    def plan(self) -> list[dict[str, str]]:
+        """Today's times, for the page."""
+        today = dt_util.now().date()
+        rows: list[tuple[datetime, str]] = []
+        if self.settings["tv"]["enabled"]:
+            for tv in self.settings["tv"]["items"]:
+                on_at, off_at = self.tv_times(tv, today)
+                rows.append((on_at, f"{self._name(tv['remote'])} on"))
+                rows.append((off_at, f"{self._name(tv['remote'])} off"))
+        lights = self.settings["lights"]
+        if lights["enabled"] and (lights["indoor"] or lights["outdoor"]):
+            rows.append((self.bedtime(today), "Lights start going off"))
+        return [{"time": when.isoformat(), "text": text} for when, text in sorted(rows)]
+
+    # ---- every minute -----------------------------------------------------
+
+    async def _async_minute(self, now: datetime) -> None:
+        if not self.active:
+            return
+        now = dt_util.as_local(now)
+        if self.settings["lights"]["enabled"]:
+            self._lights(now)
+        if self.settings["tv"]["enabled"]:
+            for tv in self.settings["tv"]["items"]:
+                self._tv(tv, now)
+        if self.settings["doors"]["enabled"]:
+            for door in self.settings["doors"]["items"]:
+                self._door(door, now)
+
+    def _lights(self, now: datetime) -> None:
+        conf = self.settings["lights"]
+        dark, was_dark = self._dark(), self._was_dark
+        self._was_dark = dark
+        lit = self._on(conf["indoor"] + conf["outdoor"])
+
+        if not dark:
+            if was_dark and lit:
+                self._note("Sunrise: lights off")
+                self._run(self._switch(lit, False))
+            return
+        if now.hour < 12:
+            return
+        if now >= self.bedtime(now.date()):
+            if lit:
+                light = random.choice(lit)
+                self._note(f"Bedtime: {self._name(light)} off")
+                self._run(self._switch([light], False, random.uniform(0, 45)))
+            return
+
+        if self._outdoor_done != now.date():
+            self._outdoor_done = now.date()
+            if conf["outdoor"]:
+                self._note("Dark outside: outdoor lights on")
+                self._run(self._switch(conf["outdoor"], True))
+        # "chance" is per 10 minutes and this runs every minute.
+        if (
+            conf["indoor"]
+            and random.random() < 1 - (1 - conf["chance"] / 100.01) ** 0.1
+        ):
+            self._run(self._change_light(conf, random.uniform(0, 45)))
+
+    async def _switch(self, lights: list[str], on: bool, wait: float = 0) -> None:
+        await asyncio.sleep(wait)
+        action = "turn_on" if on else "turn_off"
+        await self._call(f"homeassistant.{action}", {"entity_id": lights})
+
+    async def _change_light(self, conf: dict[str, Any], wait: float) -> None:
+        await asyncio.sleep(wait)
+        lit = self._on(conf["indoor"])
+        pick = random.choice(conf["indoor"])
+        if pick in lit:
+            self._note(f"{self._name(pick)} off")
+            await self._switch([pick], False)
+            return
+        if len(lit) >= conf["max_on"]:
+            other = random.choice(lit)
+            self._note(f"{self._name(other)} off")
+            await self._switch([other], False)
+            await asyncio.sleep(random.uniform(2, 10))
+        self._note(f"{self._name(pick)} on")
+        await self._switch([pick], True)
+
+    def _tv(self, tv: dict[str, Any], now: datetime) -> None:
+        remote, today = tv["remote"], now.date()
+        on_at, off_at = self.tv_times(tv, today)
+        if now >= off_at:
+            if self._tv_stopped.get(remote) != today:
+                self._tv_stopped[remote] = today
+                if self.hass.states.is_state(remote, STATE_ON):
+                    self._note(f"{self._name(remote)} off")
+                    self._run(self._call("remote.turn_off", {"entity_id": remote}))
+            return
+        if now < on_at:
+            return
+        if self._tv_started.get(remote) != today:
+            self._tv_started[remote] = today
+        elif now < self._tv_next.get(remote, now) or not self.hass.states.is_state(
+            remote, STATE_ON
+        ):
+            return
+        gap = tv["change_every"] * random.uniform(0.7, 1.3)
+        self._tv_next[remote] = now + timedelta(minutes=gap)
+        self._run(self._play(tv))
+
+    async def _play(self, tv: dict[str, Any]) -> None:
+        remote = tv["remote"]
+        if not self.hass.states.is_state(remote, STATE_ON):
+            self._note(f"{self._name(remote)} on")
+            await self._call("remote.turn_on", {"entity_id": remote})
+            await asyncio.sleep(TV_WAKE_SECONDS)
+        if tv["things"]:
+            thing = random.choice(tv["things"])
+            self._note(f"{self._name(remote)}: opening {thing}")
+            await self._call("remote.turn_on", {"entity_id": remote, "activity": thing})
+
+    # ---- doors ------------------------------------------------------------
+
+    def _door(self, door: dict[str, Any], now: datetime) -> None:
+        lock, conf = door["lock"], self.settings["doors"]
+        state = self.hass.states.get(lock)
+        if state and state.state == "locked":
+            self._door_told.pop(lock, None)
+            self._door_tried.pop(lock, None)
+            return
+        delay = timedelta(minutes=conf["delay"])
+        if self.since and now - self.since < delay:
+            return
+        if state and now - state.last_changed < delay:
+            return
+        tried = self._door_tried.get(lock)
+        if lock in self._door_busy or (
+            tried and now - tried < timedelta(minutes=conf["retry"])
+        ):
+            return
+        self._door_tried[lock] = now
+        self._door_busy.add(lock)
+        self._run(self._lock_door(door))
+
+    async def _lock_door(self, door: dict[str, Any]) -> None:
+        lock, sensor = door["lock"], door["sensor"]
+        name = self._name(lock)
+        try:
+            state = self.hass.states.get(lock)
+            if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+                await self._door_problem(lock, f"{name} is not responding.")
+                return
+            if sensor and self.hass.states.is_state(sensor, STATE_ON):
+                await self._door_problem(
+                    lock, f"{name} was left unlocked because the door is open."
+                )
+                return
+            await self._call("lock.lock", {"entity_id": lock})
+            for _ in range(LOCK_TIMEOUT):
+                if self.hass.states.is_state(lock, "locked"):
+                    message = f"{name} was unlocked and is now locked."
+                    self._note(message)
+                    await self._notify(message)
+                    return
+                await asyncio.sleep(1)
+            await self._door_problem(lock, f"{name} did NOT lock.")
+        finally:
+            self._door_busy.discard(lock)
+
+    async def _door_problem(self, lock: str, message: str) -> None:
+        """Report a problem once, not at every retry."""
+        if self._door_told.get(lock) != message:
+            self._door_told[lock] = message
+            self._note(message)
+            await self._notify(message)
+
+    # ---- cameras ----------------------------------------------------------
+
+    @callback
+    def _camera_sensor(self, event: Event) -> None:
+        old, new = event.data["old_state"], event.data["new_state"]
+        conf = self.settings["cameras"]
+        if not self.active or not conf["enabled"] or not old or not new:
+            return
+        if old.state != "off" or new.state != STATE_ON:
+            return
+        now = dt_util.utcnow()
+        for item in conf["items"]:
+            if new.entity_id not in item["sensors"]:
+                continue
+            last = self._camera_last.get(item["camera"])
+            if last and now - last < timedelta(minutes=conf["cooldown"]):
+                continue
+            self._camera_last[item["camera"]] = now
+            self._run(self._check_camera(item, new.name))
+
+    async def _check_camera(self, item: dict[str, Any], sensor_name: str) -> None:
+        camera, ai_task = item["camera"], self.settings["cameras"]["ai_task"]
+        name = self._name(camera)
+        # The minute in the name keeps at most 60 pictures per camera.
+        file = f"{camera.split('.')[1]}_{dt_util.now():%M}.jpg"
+        media = self.hass.config.media_dirs.get("local", "/media")
+        await self._call(
+            "camera.snapshot",
+            {"entity_id": camera, "filename": f"{media}/house_sitter/{file}"},
+        )
+        level, message = "unchecked", f"{name}: {sensor_name}"
+        if ai_task:
+            answer = await self._call(
+                "ai_task.generate_data",
+                {
+                    "entity_id": ai_task,
+                    "task_name": "House Sitter camera check",
+                    "instructions": self._ai_text(name, item["note"]),
+                    "structure": AI_STRUCTURE,
+                    "attachments": [
+                        {
+                            "media_content_id": f"media-source://camera/{camera}",
+                            "media_content_type": "image/jpeg",
+                        }
+                    ],
+                },
+                return_response=True,
+            )
+            data = answer.get("data") if isinstance(answer, dict) else None
+            if isinstance(data, dict) and data.get("level"):
+                level = data["level"]
+                message = f"{name} ({level}): {data.get('summary', '')}"
+        self._note(message)
+        if level not in ("none", "low"):
+            await self._notify(message, f"/media/local/house_sitter/{file}")
+
+    @staticmethod
+    def _ai_text(name: str, note: str) -> str:
+        return (
+            f"This is a snapshot from the {name} home security camera. "
+            f"The residents are away on vacation. {note}\n"
+            "A motion detector went off, but it is often wrong. Describe only what is "
+            "clearly visible. Glare, shadows, plants and furniture are not people, "
+            "vehicles or animals.\n"
+            "Rate the threat. none: nothing there, or only an animal. low: a person or "
+            "vehicle that looks routine. medium: an unknown person close to the house, "
+            "lingering or looking around. high: someone trying doors or windows, "
+            "climbing, masked or armed."
+        )
+
+    # ---- people -----------------------------------------------------------
+
+    @callback
+    def _person_changed(self, event: Event) -> None:
+        old, new = event.data["old_state"], event.data["new_state"]
+        if not old or not new:
+            return
+        home, arrival = self.settings["home"], self.settings["arrival"]
+        if (
+            self.active
+            and home["enabled"]
+            and new.entity_id in home["people"]
+            and old.state != STATE_HOME
+            and all(self.hass.states.is_state(p, STATE_HOME) for p in home["people"])
+        ):
+            self.hass.async_create_task(
+                self.async_set_active(False, ": everyone is home")
+            )
+        if (
+            arrival["enabled"]
+            and arrival["lights"]
+            and new.entity_id in arrival["people"]
+            and self._dark()
+            and new.state != STATE_HOME
+            and self._near(new)
+            and not self._near(old)
+        ):
+            self._note(f"{new.name} is almost home: lights on")
+            self._run(self._switch(arrival["lights"], True))
+
+    def _near(self, state: Any) -> bool:
+        if state.state == STATE_HOME:
+            return True
+        config = self.hass.config
+        meters = location_distance(
+            config.latitude,
+            config.longitude,
+            state.attributes.get("latitude"),
+            state.attributes.get("longitude"),
+        )
+        if meters is None:
+            return False
+        limit = DistanceConverter.convert(
+            self.settings["arrival"]["distance"],
+            config.units.length_unit,
+            UnitOfLength.METERS,
+        )
+        return meters <= limit

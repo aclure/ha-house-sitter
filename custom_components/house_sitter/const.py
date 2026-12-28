@@ -1,0 +1,128 @@
+"""Constants and the settings schema."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import voluptuous as vol
+
+from homeassistant.helpers import config_validation as cv
+
+DOMAIN = "house_sitter"
+PANEL_URL = "house-sitter"
+STATIC_URL = "/house_sitter_static"
+STORAGE_KEY = DOMAIN
+STORAGE_VERSION = 1
+
+
+def _time(value: Any) -> str:
+    """Accept HH:MM or HH:MM:SS and keep HH:MM:SS."""
+    return cv.time(value).strftime("%H:%M:%S")
+
+
+def _whole(low: int, high: int) -> vol.All:
+    return vol.All(vol.Coerce(int), vol.Range(min=low, max=high))
+
+
+def _optional_entity(domain: str) -> vol.Any:
+    return vol.Any(None, vol.All("", lambda _: None), cv.entity_domain(domain))
+
+
+def _start_before_stop(tv: dict[str, Any]) -> dict[str, Any]:
+    if tv["start"] >= tv["stop"]:
+        raise vol.Invalid("A TV's time off must be later than its time on")
+    return tv
+
+
+SWITCHABLE = cv.entities_domain(["light", "switch"])
+
+TV_SCHEMA = vol.All(
+    vol.Schema(
+        {
+            vol.Required("remote"): cv.entity_domain("remote"),
+            vol.Optional("things", default=list): [cv.string],
+            vol.Optional("start", default="10:00:00"): _time,
+            vol.Optional("start_window", default=60): _whole(0, 180),
+            vol.Optional("stop", default="22:00:00"): _time,
+            vol.Optional("stop_window", default=60): _whole(0, 180),
+            vol.Optional("change_every", default=30): _whole(5, 240),
+        }
+    ),
+    _start_before_stop,
+)
+
+SETTINGS_SCHEMA = vol.Schema(
+    {
+        vol.Optional("lights", default=dict): vol.Schema(
+            {
+                vol.Optional("enabled", default=True): cv.boolean,
+                vol.Optional("indoor", default=list): SWITCHABLE,
+                vol.Optional("outdoor", default=list): SWITCHABLE,
+                vol.Optional("max_on", default=2): _whole(1, 20),
+                vol.Optional("chance", default=40): _whole(5, 100),
+                vol.Optional("bedtime", default="22:00:00"): _time,
+                vol.Optional("bedtime_window", default=60): _whole(0, 180),
+                vol.Optional("follow_tv", default=True): cv.boolean,
+            }
+        ),
+        vol.Optional("tv", default=dict): vol.Schema(
+            {
+                vol.Optional("enabled", default=True): cv.boolean,
+                vol.Optional("items", default=list): [TV_SCHEMA],
+            }
+        ),
+        vol.Optional("doors", default=dict): vol.Schema(
+            {
+                vol.Optional("enabled", default=True): cv.boolean,
+                vol.Optional("items", default=list): [
+                    vol.Schema(
+                        {
+                            vol.Required("lock"): cv.entity_domain("lock"),
+                            vol.Optional("sensor", default=None): _optional_entity(
+                                "binary_sensor"
+                            ),
+                        }
+                    )
+                ],
+                vol.Optional("delay", default=5): _whole(1, 60),
+                vol.Optional("retry", default=15): _whole(5, 240),
+            }
+        ),
+        vol.Optional("cameras", default=dict): vol.Schema(
+            {
+                vol.Optional("enabled", default=True): cv.boolean,
+                vol.Optional("items", default=list): [
+                    vol.Schema(
+                        {
+                            vol.Required("camera"): cv.entity_domain("camera"),
+                            vol.Optional("sensors", default=list): cv.entities_domain(
+                                "binary_sensor"
+                            ),
+                            vol.Optional("note", default=""): cv.string,
+                        }
+                    )
+                ],
+                vol.Optional("ai_task", default=None): _optional_entity("ai_task"),
+                vol.Optional("cooldown", default=3): _whole(0, 60),
+            }
+        ),
+        vol.Optional("home", default=dict): vol.Schema(
+            {
+                vol.Optional("enabled", default=True): cv.boolean,
+                vol.Optional("people", default=list): cv.entities_domain("person"),
+            }
+        ),
+        vol.Optional("arrival", default=dict): vol.Schema(
+            {
+                vol.Optional("enabled", default=False): cv.boolean,
+                vol.Optional("people", default=list): cv.entities_domain("person"),
+                vol.Optional("lights", default=list): SWITCHABLE,
+                vol.Optional("distance", default=2): vol.All(
+                    vol.Coerce(float), vol.Range(min=0.1, max=50)
+                ),
+            }
+        ),
+        vol.Optional("notify", default=list): [cv.slug],
+    },
+    extra=vol.REMOVE_EXTRA,
+)

@@ -1,0 +1,9 @@
+{
+  "entity": {
+    "switch": {
+      "house_sitter": {
+        "default": "mdi:palm-tree"
+      }
+    }
+  }
+}
