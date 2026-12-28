@@ -1,0 +1,14 @@
+{
+  "domain": "vacation_mode",
+  "name": "Vacation Mode",
+  "after_dependencies": ["ai_task", "camera", "lock", "person", "remote", "sun"],
+  "codeowners": ["@aclure"],
+  "config_flow": true,
+  "dependencies": ["frontend", "http", "panel_custom", "websocket_api"],
+  "documentation": "https://github.com/aclure/ha-vacation-mode",
+  "integration_type": "service",
+  "iot_class": "calculated",
+  "issue_tracker": "https://github.com/aclure/ha-vacation-mode/issues",
+  "single_config_entry": true,
+  "version": "1.0.0"
+}
