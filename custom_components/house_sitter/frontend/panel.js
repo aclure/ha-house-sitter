@@ -23,10 +23,10 @@ const SECTIONS = [
     key: "tv", icon: "mdi:television", title: "TVs",
     text: "Turns a TV on in the morning, changes what's on during the day and turns it off at night. Another TV can take over until morning.",
     add: "Add a TV", main: "remote",
-    fresh: { things: [], start: "10:00:00", start_window: 60, stop: "22:00:00", stop_window: 60, change_every: 30, night_after: null, change_for: 120, wake: null },
+    fresh: { things: [], start: "10:00:00", start_window: 60, stop: "22:00:00", stop_window: 60, change_every: 30, night_after: null, change_for: 120, wake: null, player: null },
     item: [
       ["remote", "TV remote", ent("remote")],
-      ["things", "Things to play", { text: { multiple: true } }, "Links, such as a video or https://www.youtube.com. One is picked at random each time"],
+      ["things", "Things to play", { text: { multiple: true } }, "Links, such as a video or https://www.youtube.com. On a Fire TV, app names such as com.netflix.ninja. One is picked at random each time"],
       ["night_after", "On all night, after this TV (optional)", ent("remote"), "Comes on when that TV goes off and stays on until morning. That TV must be on this list too"],
       ["start", "Earliest time on", clock, "", byDay],
       ["start_window", "Time on varies by up to", num(0, 180, "min"), "", byDay],
@@ -35,6 +35,27 @@ const SECTIONS = [
       ["change_every", "Change about every", num(5, 240, "min")],
       ["change_for", "Stop changing after at most", num(10, 720, "min"), "Then it stays on what it is showing", (tv) => tv.night_after],
       ["wake", "Wake it with (optional)", ent(["button", "script"]), "Only for a TV that can't be turned on while it sleeps, for example a Wake on LAN button"],
+      ["player", "Player that shows if it is playing (optional)", ent("media_player"), "The app buttons below stop once something plays. A Fire TV finds its own"],
+    ],
+    extra(panel, item) {
+      const said = el("span", { className: "said" });
+      return [el("button", { className: "try", textContent: "Try it now", onclick: async () => {
+        if (!item.remote) return;
+        if (!panel._bar.hidden) { said.textContent = "Save your changes first."; return; }
+        try {
+          const { thing } = await panel._hass.callWS({ type: "house_sitter/try", remote: item.remote });
+          said.textContent = thing ? `Opening ${thing}. Watch the TV for a minute.` : "Turning the TV on.";
+        } catch (err) { said.textContent = err.message || "That did not work."; }
+      } }), said];
+    },
+  },
+  {
+    key: "apps", icon: "mdi:remote-tv", title: "App buttons",
+    text: "Some apps, such as Netflix, open on a menu. These buttons are pressed after the app opens, to choose a profile and start something.",
+    add: "Add an app", main: "app", fresh: { app: "", keys: "WAIT 15, OK" },
+    item: [
+      ["app", "App", { text: {} }, "The same text as under Things to play, or several with commas. End with * to match everything that starts with it"],
+      ["keys", "Buttons to press", { text: { multiline: true } }, "Separate with commas. WAIT 5 waits 5 seconds. DOWN 0-2 presses 0, 1 or 2 times at random"],
     ],
   },
   {
@@ -51,8 +72,27 @@ const SECTIONS = [
     ],
   },
   {
+    key: "ai", store: "cameras", icon: "mdi:creation", title: "AI for the cameras",
+    text: "Optional. An AI looks at each picture, so you only hear about things worth checking. It can run at home or online.",
+    form: [
+      ["ai_task", "AI that checks the pictures", ent("ai_task"), "Leave empty to be told about all movement"],
+      ["ai_backup", "Backup AI (optional)", ent("ai_task"), "Used when the first one does not answer"],
+    ],
+    note(hass, conf) {
+      const used = [conf.ai_task, conf.ai_backup].filter(Boolean);
+      if (!used.length) return Object.keys(hass.states).some((id) => id.startsWith("ai_task.")) ? "No AI is chosen." : "You have no AI yet. Add one below, then come back and choose it.";
+      return used.map((id) => `${hass.states[id]?.attributes.friendly_name || id}: ` + (hass.entities[id]?.platform === "ollama"
+        ? "pictures go to your own Ollama server." : "pictures are sent to an online service, unless you run this AI yourself.")).join(" ");
+    },
+    links: [
+      ["Add a local AI (Ollama)", "/config/integrations/dashboard/add?domain=ollama"],
+      ["Add Claude (online)", "/config/integrations/dashboard/add?domain=anthropic"],
+      ["How to set it up", "https://github.com/aclure/ha-house-sitter#choose-an-ai"],
+    ],
+  },
+  {
     key: "cameras", icon: "mdi:cctv", title: "Cameras",
-    text: "Takes a picture when something moves and notifies you. With an AI, you only hear about things worth checking.",
+    text: "Takes a picture when something moves and notifies you. With an AI, chosen above, you only hear about things worth checking.",
     add: "Add a camera", main: "camera", fresh: { sensors: [], note: "" },
     item: [
       ["camera", "Camera", ent("camera")],
@@ -60,7 +100,6 @@ const SECTIONS = [
       ["note", "Hint for the AI (optional)", { text: {} }],
     ],
     form: [
-      ["ai_task", "AI that checks the pictures (optional)", ent("ai_task"), "Pictures are sent to this AI. A local one keeps them at home"],
       ["cooldown", "Wait between alerts from one camera", num(0, 60, "min")],
     ],
   },
@@ -94,6 +133,10 @@ p{margin:6px 0 14px;color:var(--secondary-text-color);line-height:1.4}
 button{font:inherit;cursor:pointer;border-radius:18px;padding:8px 16px;border:1px solid var(--divider-color);background:none;color:var(--primary-color)}
 button.main{background:var(--primary-color);color:var(--text-primary-color,#fff);border-color:transparent}
 button.red{color:var(--error-color);margin-top:10px}
+button.try{margin:10px 8px 0 0}
+.links{display:flex;flex-wrap:wrap;gap:10px 18px;margin-top:12px}
+a{color:var(--primary-color)}
+.said{color:var(--secondary-text-color);margin-right:8px}
 button:disabled{opacity:.5;cursor:default}
 .add{margin-bottom:14px}
 .off{opacity:.55}
@@ -177,6 +220,7 @@ class HouseSitterPanel extends HTMLElement {
 
   _build() {
     this._forms = [];
+    this._notes = [];
     this._menu = Object.assign(document.createElement("ha-menu-button"), { hass: this._hass, narrow: this._narrow });
     this._power = this._toggle(false, (on) => this._setActive(on), "House Sitter");
     this._state = el("p");
@@ -217,9 +261,9 @@ class HouseSitterPanel extends HTMLElement {
   }
 
   _section(section) {
-    const conf = this._settings[section.key];
-    const body = el("div", { className: conf.enabled ? "" : "off" });
-    const toggle = this._toggle(conf.enabled, (on) => {
+    const conf = this._settings[section.store || section.key];
+    const body = el("div", { className: conf.enabled || section.store ? "" : "off" });
+    const toggle = section.store ? null : this._toggle(conf.enabled, (on) => {
       conf.enabled = on;
       body.className = on ? "" : "off";
       this._changed();
@@ -228,11 +272,21 @@ class HouseSitterPanel extends HTMLElement {
       const list = el("div");
       const draw = () => list.replaceChildren(...conf.items.map((item, index) => el("div", { className: "item" },
         this._form(section.item, item),
+        ...(section.extra ? section.extra(this, item) : []),
         el("button", { className: "red", textContent: "Remove", onclick: () => { conf.items.splice(index, 1); draw(); this._changed(); } }))));
       draw();
       body.append(list, el("button", { className: "add", textContent: section.add, onclick: () => { conf.items.push(copy(section.fresh)); draw(); this._changed(); } }));
     }
     if (section.form) body.append(this._form(section.form, conf));
+    if (section.note) {
+      const note = el("p");
+      const write = () => { note.textContent = section.note(this._hass, conf); };
+      write();
+      this._notes.push(write);
+      body.append(note);
+    }
+    if (section.links) body.append(el("div", { className: "links" }, ...section.links.map(([text, href]) =>
+      el("a", { textContent: text, href, target: href.startsWith("http") ? "_blank" : "_top", rel: "noopener" }))));
     return el("section", {}, this._top(section.icon, section.title, toggle), el("p", { textContent: section.text }), body);
   }
 
@@ -259,6 +313,7 @@ class HouseSitterPanel extends HTMLElement {
   _changed() {
     this._bar.hidden = false;
     this._error.textContent = "";
+    for (const write of this._notes) write();
   }
 
   _undo() {
@@ -272,7 +327,7 @@ class HouseSitterPanel extends HTMLElement {
     for (const section of SECTIONS) {
       if (!section.item) continue;
       if (settings[section.key].items.some((item) => !item[section.main])) {
-        this._error.textContent = `${section.title}: choose a ${section.key === "tv" ? "TV" : section.main} or remove the empty box.`;
+        this._error.textContent = `${section.title}: fill in the ${section.key === "tv" ? "TV" : section.main} or remove the empty box.`;
         return;
       }
     }
