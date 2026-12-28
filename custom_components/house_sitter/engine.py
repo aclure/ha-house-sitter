@@ -35,6 +35,8 @@ _LOGGER = logging.getLogger(__name__)
 SIGNAL_UPDATE = f"{DOMAIN}_update"
 LOCK_TIMEOUT = 90
 TV_WAKE_SECONDS = 15
+TV_WAKE_TIMEOUT = 45
+TV_NIGHT_GAP = timedelta(minutes=3)
 
 AI_STRUCTURE = {
     "level": {
@@ -203,8 +205,24 @@ class HouseSitterEngine:
         late = datetime.combine(day, time(23, 45), dt_util.get_default_time_zone())
         return max(base, min(base + timedelta(minutes=rng.uniform(0, window)), late))
 
+    def _day_tv(self, tv: dict[str, Any]) -> dict[str, Any] | None:
+        """The TV that this one takes over from at night, if any."""
+        for other in self.settings["tv"]["items"]:
+            if other["remote"] == tv["night_after"] and not other["night_after"]:
+                return other
+        return None
+
     def tv_times(self, tv: dict[str, Any], day: date) -> tuple[datetime, datetime]:
-        """When a TV goes on and off on a day."""
+        """When a TV goes on, and when it goes off after that.
+
+        A night TV fills the gap between the day TV going off and coming on again.
+        """
+        if day_tv := self._day_tv(tv):
+            next_day = day + timedelta(days=1)
+            return (
+                self.tv_times(day_tv, day)[1] + TV_NIGHT_GAP,
+                self.tv_times(day_tv, next_day)[0] - TV_NIGHT_GAP,
+            )
         on_at = self._at(day, tv["start"], tv["start_window"], tv["remote"] + "on")
         off_at = self._at(day, tv["stop"], tv["stop_window"], tv["remote"] + "off")
         return on_at, max(on_at, off_at)
@@ -213,7 +231,9 @@ class HouseSitterEngine:
         """When the lights start going off on a day."""
         lights, tvs = self.settings["lights"], self.settings["tv"]
         if lights["follow_tv"] and tvs["enabled"] and tvs["items"]:
-            last = max(self.tv_times(tv, day)[1] for tv in tvs["items"])
+            last = max(
+                self.tv_times(tv, day)[1] for tv in tvs["items"] if not self._day_tv(tv)
+            )
             return last + timedelta(minutes=2)
         return self._at(day, lights["bedtime"], lights["bedtime_window"], "bedtime")
 
@@ -224,6 +244,8 @@ class HouseSitterEngine:
         if self.settings["tv"]["enabled"]:
             for tv in self.settings["tv"]["items"]:
                 on_at, off_at = self.tv_times(tv, today)
+                if self._day_tv(tv):
+                    off_at = self.tv_times(tv, today - timedelta(days=1))[1]
                 rows.append((on_at, f"{self._name(tv['remote'])} on"))
                 rows.append((off_at, f"{self._name(tv['remote'])} off"))
         lights = self.settings["lights"]
@@ -300,22 +322,31 @@ class HouseSitterEngine:
         await self._switch([pick], True)
 
     def _tv(self, tv: dict[str, Any], now: datetime) -> None:
-        remote, today = tv["remote"], now.date()
-        on_at, off_at = self.tv_times(tv, today)
+        remote, day = tv["remote"], now.date()
+        on_at, off_at = self.tv_times(tv, day)
+        settled = False
+        if self._day_tv(tv):
+            if now < on_at:
+                day -= timedelta(days=1)
+                on_at, off_at = self.tv_times(tv, day)
+            rng = random.Random(f"{self._seed}|{day}|{remote}change")
+            minutes = tv["change_for"] * rng.uniform(0.4, 1)
+            settled = now >= on_at + timedelta(minutes=minutes)
         if now >= off_at:
-            if self._tv_stopped.get(remote) != today:
-                self._tv_stopped[remote] = today
+            if self._tv_stopped.get(remote) != day:
+                self._tv_stopped[remote] = day
                 if self.hass.states.is_state(remote, STATE_ON):
                     self._note(f"{self._name(remote)} off")
                     self._run(self._call("remote.turn_off", {"entity_id": remote}))
             return
         if now < on_at:
             return
-        if self._tv_started.get(remote) != today:
-            self._tv_started[remote] = today
-        elif now < self._tv_next.get(remote, now) or not self.hass.states.is_state(
-            remote, STATE_ON
-        ):
+        is_on = self.hass.states.is_state(remote, STATE_ON)
+        if self._tv_started.get(remote) != day:
+            self._tv_started[remote] = day
+            if settled and is_on:
+                return
+        elif settled or not is_on or now < self._tv_next.get(remote, now):
             return
         gap = tv["change_every"] * random.uniform(0.7, 1.3)
         self._tv_next[remote] = now + timedelta(minutes=gap)
@@ -325,12 +356,25 @@ class HouseSitterEngine:
         remote = tv["remote"]
         if not self.hass.states.is_state(remote, STATE_ON):
             self._note(f"{self._name(remote)} on")
-            await self._call("remote.turn_on", {"entity_id": remote})
+            if tv["wake"]:
+                await self._wake(remote, tv["wake"])
+            if not self.hass.states.is_state(remote, STATE_ON):
+                await self._call("remote.turn_on", {"entity_id": remote})
             await asyncio.sleep(TV_WAKE_SECONDS)
         if tv["things"]:
             thing = random.choice(tv["things"])
             self._note(f"{self._name(remote)}: opening {thing}")
             await self._call("remote.turn_on", {"entity_id": remote, "activity": thing})
+
+    async def _wake(self, remote: str, wake: str) -> None:
+        """Wake a TV that is off the network and wait until it answers."""
+        action = "button.press" if wake.startswith("button.") else "script.turn_on"
+        await self._call(action, {"entity_id": wake})
+        for _ in range(TV_WAKE_TIMEOUT):
+            state = self.hass.states.get(remote)
+            if state and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+                return
+            await asyncio.sleep(1)
 
     # ---- doors ------------------------------------------------------------
 
@@ -490,6 +534,8 @@ class HouseSitterEngine:
     def _near(self, state: Any) -> bool:
         if state.state == STATE_HOME:
             return True
+        if state.attributes.get("latitude") is None:
+            return False
         config = self.hass.config
         meters = location_distance(
             config.latitude,

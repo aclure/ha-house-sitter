@@ -24,11 +24,13 @@ def _whole(low: int, high: int) -> vol.All:
     return vol.All(vol.Coerce(int), vol.Range(min=low, max=high))
 
 
-def _optional_entity(domain: str) -> vol.Any:
+def _optional_entity(domain: str | list[str]) -> vol.Any:
     return vol.Any(None, vol.All("", lambda _: None), cv.entity_domain(domain))
 
 
-def _start_before_stop(tv: dict[str, Any]) -> dict[str, Any]:
+def _check_tv(tv: dict[str, Any]) -> dict[str, Any]:
+    if tv["night_after"] == tv["remote"]:
+        raise vol.Invalid("A TV can't take over from itself")
     if tv["start"] >= tv["stop"]:
         raise vol.Invalid("A TV's time off must be later than its time on")
     return tv
@@ -46,9 +48,12 @@ TV_SCHEMA = vol.All(
             vol.Optional("stop", default="22:00:00"): _time,
             vol.Optional("stop_window", default=60): _whole(0, 180),
             vol.Optional("change_every", default=30): _whole(5, 240),
+            vol.Optional("night_after", default=None): _optional_entity("remote"),
+            vol.Optional("change_for", default=120): _whole(10, 720),
+            vol.Optional("wake", default=None): _optional_entity(["button", "script"]),
         }
     ),
-    _start_before_stop,
+    _check_tv,
 )
 
 SETTINGS_SCHEMA = vol.Schema(
