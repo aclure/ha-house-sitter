@@ -46,7 +46,7 @@ The Marketplace is HACS, now built into Home Assistant.
 ## Set it up
 
 1. Open **House Sitter** in the left menu.
-2. Choose your lights, TVs, doors, cameras and people.
+2. Choose your lights, TVs, doors, cameras and people. Under **Cameras**, turn on **All cameras** to watch every camera with its own motion or person sensor, and check the ones to leave out. Or leave it off and add cameras one at a time.
 3. Press **Save**.
 4. Turn on the switch at the top when you leave.
 
