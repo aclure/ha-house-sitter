@@ -23,7 +23,16 @@ Times are different every day. You can switch each part off, and leave out whate
 
 You need Home Assistant 2025.8 or newer.
 
-**With HACS**
+**With the Marketplace** (recent Home Assistant)
+
+The Marketplace is HACS, now built into Home Assistant.
+
+1. Go to **Settings > Marketplace** and choose **Add from link**. If you don't see Marketplace in Settings, use the HACS steps below.
+2. Paste `https://github.com/aclure/ha-house-sitter` and choose **Add**. The first time, Home Assistant asks you to connect a GitHub account: it shows a code to enter on GitHub.
+3. Open **House Sitter** in the list and choose **Install**.
+4. Choose **Restart Home Assistant**.
+
+**With HACS** (older Home Assistant)
 
 1. Open HACS, then the three-dot menu, then **Custom repositories**.
 2. Paste `https://github.com/aclure/ha-house-sitter`, choose the type **Integration**, and add it.
@@ -209,7 +218,7 @@ This helps, but it is not an alarm system. Don't rely on it as your only protect
 ## Remove it
 
 1. Go to **Settings > Devices & services > House Sitter**, open the three-dot menu and choose **Delete**. The page and the switch disappear.
-2. Remove **House Sitter** in HACS, or delete the folder `custom_components/house_sitter`, then restart Home Assistant.
+2. Remove **House Sitter** in the Marketplace or HACS, or delete the folder `custom_components/house_sitter`, then restart Home Assistant.
 
 Saved camera pictures stay in your media folder under `house_sitter` until you delete them.
 
