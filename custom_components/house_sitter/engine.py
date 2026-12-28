@@ -6,18 +6,23 @@ import asyncio
 from collections import deque
 from collections.abc import Callable, Coroutine
 from datetime import date, datetime, time, timedelta
+from fnmatch import fnmatchcase
 import logging
 import random
+import shlex
 from typing import Any
 
 from homeassistant.const import (
     STATE_HOME,
+    STATE_OFF,
     STATE_ON,
+    STATE_STANDBY,
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
     UnitOfLength,
 )
 from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import (
     async_track_state_change_event,
@@ -28,7 +33,13 @@ from homeassistant.util import dt as dt_util
 from homeassistant.util.location import distance as location_distance
 from homeassistant.util.unit_conversion import DistanceConverter
 
-from .const import DOMAIN, SETTINGS_SCHEMA, STORAGE_KEY, STORAGE_VERSION
+from .const import (
+    DOMAIN,
+    SETTINGS_SCHEMA,
+    STORAGE_KEY,
+    STORAGE_VERSION,
+    parse_keys,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -37,6 +48,15 @@ LOCK_TIMEOUT = 90
 TV_WAKE_SECONDS = 15
 TV_WAKE_TIMEOUT = 45
 TV_NIGHT_GAP = timedelta(minutes=3)
+# These find something to play, so they are skipped once something plays.
+# Full names, such as DPAD_CENTER, are always pressed.
+FIND_KEYS = {
+    "OK": "DPAD_CENTER",
+    "UP": "DPAD_UP",
+    "DOWN": "DPAD_DOWN",
+    "LEFT": "DPAD_LEFT",
+    "RIGHT": "DPAD_RIGHT",
+}
 
 AI_STRUCTURE = {
     "level": {
@@ -63,6 +83,7 @@ class HouseSitterEngine:
         self.since: datetime | None = None
         self.log: deque[dict[str, str]] = deque(maxlen=50)
         self._seed = seed
+        self._tries = 0
         self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, STORAGE_KEY)
         self._unsubs: list[Callable[[], None]] = []
         self._tasks: set[asyncio.Task[None]] = set()
@@ -321,6 +342,31 @@ class HouseSitterEngine:
         self._note(f"{self._name(pick)} on")
         await self._switch([pick], True)
 
+    def _adb_player(self, remote: str) -> str | None:
+        """The media player of a Fire TV or other TV that is controlled by ADB.
+
+        An ADB remote can't open apps or tell whether the TV is on. Its player can.
+        """
+        registry = er.async_get(self.hass)
+        entry = registry.async_get(remote)
+        if entry is None or entry.platform != "androidtv" or not entry.config_entry_id:
+            return None
+        for other in er.async_entries_for_config_entry(registry, entry.config_entry_id):
+            if other.domain == "media_player":
+                return other.entity_id
+        return None
+
+    def _tv_on(self, remote: str) -> bool:
+        if player := self._adb_player(remote):
+            state = self.hass.states.get(player)
+            return state is not None and state.state not in (
+                STATE_OFF,
+                STATE_STANDBY,
+                STATE_UNAVAILABLE,
+                STATE_UNKNOWN,
+            )
+        return self.hass.states.is_state(remote, STATE_ON)
+
     def _tv(self, tv: dict[str, Any], now: datetime) -> None:
         remote, day = tv["remote"], now.date()
         on_at, off_at = self.tv_times(tv, day)
@@ -335,13 +381,13 @@ class HouseSitterEngine:
         if now >= off_at:
             if self._tv_stopped.get(remote) != day:
                 self._tv_stopped[remote] = day
-                if self.hass.states.is_state(remote, STATE_ON):
+                if self._tv_on(remote):
                     self._note(f"{self._name(remote)} off")
                     self._run(self._call("remote.turn_off", {"entity_id": remote}))
             return
         if now < on_at:
             return
-        is_on = self.hass.states.is_state(remote, STATE_ON)
+        is_on = self._tv_on(remote)
         if self._tv_started.get(remote) != day:
             self._tv_started[remote] = day
             if settled and is_on:
@@ -352,19 +398,95 @@ class HouseSitterEngine:
         self._tv_next[remote] = now + timedelta(minutes=gap)
         self._run(self._play(tv))
 
-    async def _play(self, tv: dict[str, Any]) -> None:
+    def try_tv(self, remote: str) -> str | None:
+        """Open the next thing on a TV now, to see whether it works."""
+        for tv in self.settings["tv"]["items"]:
+            if tv["remote"] == remote:
+                things = tv["things"]
+                thing = things[self._tries % len(things)] if things else None
+                self._tries += 1
+                self._run(self._play(tv, thing))
+                return thing or ""
+        return None
+
+    async def _play(self, tv: dict[str, Any], thing: str | None = None) -> None:
         remote = tv["remote"]
-        if not self.hass.states.is_state(remote, STATE_ON):
+        if not self._tv_on(remote):
             self._note(f"{self._name(remote)} on")
             if tv["wake"]:
                 await self._wake(remote, tv["wake"])
-            if not self.hass.states.is_state(remote, STATE_ON):
+            if not self._tv_on(remote):
                 await self._call("remote.turn_on", {"entity_id": remote})
             await asyncio.sleep(TV_WAKE_SECONDS)
+            if player := self._adb_player(remote):
+                await self._refresh(player)
         if tv["things"]:
-            thing = random.choice(tv["things"])
+            thing = thing or random.choice(tv["things"])
             self._note(f"{self._name(remote)}: opening {thing}")
+            await self._open(remote, thing)
+            await self._press(tv, thing)
+
+    async def _open(self, remote: str, thing: str) -> None:
+        """Open a link or an app."""
+        if not (player := self._adb_player(remote)):
             await self._call("remote.turn_on", {"entity_id": remote, "activity": thing})
+        elif "://" in thing:
+            link = f"am start -a android.intent.action.VIEW -d {shlex.quote(thing)}"
+            await self._call(
+                "remote.send_command", {"entity_id": remote, "command": link}
+            )
+        else:
+            await self._call(
+                "media_player.select_source", {"entity_id": player, "source": thing}
+            )
+
+    async def _press(self, tv: dict[str, Any], thing: str) -> None:
+        """Press the buttons that start something in an app."""
+        apps = self.settings["apps"]
+        keys = next(
+            (
+                app["keys"]
+                for app in apps["items"]
+                if any(fnmatchcase(thing, a.strip()) for a in app["app"].split(","))
+            ),
+            "",
+        )
+        if not apps["enabled"] or not keys:
+            return
+        remote = tv["remote"]
+        adb = self._adb_player(remote)
+        for name, low, high in parse_keys(keys):
+            count = random.randint(low, high)
+            if name == "WAIT":
+                await asyncio.sleep(count)
+                continue
+            if not self._tv_on(remote):
+                return
+            if not count or (name in FIND_KEYS and await self._playing(tv)):
+                continue
+            button = FIND_KEYS.get(name, name)
+            await self._call(
+                "remote.send_command",
+                {
+                    "entity_id": remote,
+                    "command": f"input keyevent {button}" if adb else button,
+                    "num_repeats": count,
+                    "delay_secs": 0.6,
+                },
+            )
+        if tv["player"] or adb:
+            await asyncio.sleep(TV_WAKE_SECONDS)
+            found = "is playing" if await self._playing(tv) else "did not start playing"
+            self._note(f"{self._name(remote)}: {thing} {found}")
+
+    async def _playing(self, tv: dict[str, Any]) -> bool:
+        if not (player := tv["player"] or self._adb_player(tv["remote"])):
+            return False
+        await self._refresh(player)
+        return self.hass.states.is_state(player, "playing")
+
+    async def _refresh(self, entity_id: str) -> None:
+        await self._call("homeassistant.update_entity", {"entity_id": [entity_id]})
 
     async def _wake(self, remote: str, wake: str) -> None:
         """Wake a TV that is off the network and wait until it answers."""
@@ -372,7 +494,7 @@ class HouseSitterEngine:
         await self._call(action, {"entity_id": wake})
         for _ in range(TV_WAKE_TIMEOUT):
             state = self.hass.states.get(remote)
-            if state and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            if state and state.state != STATE_UNAVAILABLE:
                 return
             await asyncio.sleep(1)
 
@@ -452,7 +574,7 @@ class HouseSitterEngine:
             self._run(self._check_camera(item, new.name))
 
     async def _check_camera(self, item: dict[str, Any], sensor_name: str) -> None:
-        camera, ai_task = item["camera"], self.settings["cameras"]["ai_task"]
+        camera, conf = item["camera"], self.settings["cameras"]
         name = self._name(camera)
         # The minute in the name keeps at most 60 pictures per camera.
         file = f"{camera.split('.')[1]}_{dt_util.now():%M}.jpg"
@@ -462,7 +584,7 @@ class HouseSitterEngine:
             {"entity_id": camera, "filename": f"{media}/house_sitter/{file}"},
         )
         level, message = "unchecked", f"{name}: {sensor_name}"
-        if ai_task:
+        for ai_task in filter(None, (conf["ai_task"], conf["ai_backup"])):
             answer = await self._call(
                 "ai_task.generate_data",
                 {
@@ -483,6 +605,7 @@ class HouseSitterEngine:
             if isinstance(data, dict) and data.get("level"):
                 level = data["level"]
                 message = f"{name} ({level}): {data.get('summary', '')}"
+                break
         self._note(message)
         if level not in ("none", "low"):
             await self._notify(message, f"/media/local/house_sitter/{file}")

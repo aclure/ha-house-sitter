@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import voluptuous as vol
@@ -28,6 +29,48 @@ def _optional_entity(domain: str | list[str]) -> vol.Any:
     return vol.Any(None, vol.All("", lambda _: None), cv.entity_domain(domain))
 
 
+# One step is a button or WAIT, then a number or a range to pick from.
+KEY_STEP = re.compile(r"([A-Z0-9_]+)(?: (\d{1,3})(?:-(\d{1,3}))?)?")
+
+DEFAULT_APPS = [
+    {
+        "app": "netflix://, com.netflix.ninja",
+        "keys": "WAIT 18, DPAD_CENTER, WAIT 7, DPAD_DOWN 0-2, DPAD_RIGHT 0-4, WAIT 1,"
+        " DPAD_CENTER, WAIT 7, DPAD_CENTER, WAIT 2, MEDIA_PLAY",
+    },
+    {
+        "app": "https://www.youtube.com, com.amazon.firetv.youtube",
+        "keys": "WAIT 12, DPAD_CENTER, WAIT 7, DPAD_CENTER, WAIT 2, MEDIA_PLAY",
+    },
+    {
+        "app": "https://tv.youtube.com",
+        "keys": "WAIT 12, OK, WAIT 7, DPAD_UP, WAIT 1, DPAD_CENTER, WAIT 6,"
+        " CHANNEL_UP 1-7",
+    },
+]
+
+
+def parse_keys(value: str) -> list[tuple[str, int, int]]:
+    """Turn "WAIT 5, DOWN 0-2, OK" into (name, lowest, highest) steps."""
+    steps = []
+    for part in filter(None, (p.strip().upper() for p in value.split(","))):
+        if not (match := KEY_STEP.fullmatch(part)):
+            raise vol.Invalid(f'Can\'t read the button step "{part}"')
+        name, low, high = match.groups()
+        first = int(low or 1)
+        last = int(high or first)
+        if first > last or last > (120 if name == "WAIT" else 20):
+            raise vol.Invalid(f'The number in "{part}" is too big or reversed')
+        steps.append((name, first, last))
+    return steps
+
+
+def _keys(value: Any) -> str:
+    text = cv.string(value)
+    parse_keys(text)
+    return text
+
+
 def _check_tv(tv: dict[str, Any]) -> dict[str, Any]:
     if tv["night_after"] == tv["remote"]:
         raise vol.Invalid("A TV can't take over from itself")
@@ -51,6 +94,7 @@ TV_SCHEMA = vol.All(
             vol.Optional("night_after", default=None): _optional_entity("remote"),
             vol.Optional("change_for", default=120): _whole(10, 720),
             vol.Optional("wake", default=None): _optional_entity(["button", "script"]),
+            vol.Optional("player", default=None): _optional_entity("media_player"),
         }
     ),
     _check_tv,
@@ -74,6 +118,19 @@ SETTINGS_SCHEMA = vol.Schema(
             {
                 vol.Optional("enabled", default=True): cv.boolean,
                 vol.Optional("items", default=list): [TV_SCHEMA],
+            }
+        ),
+        vol.Optional("apps", default=dict): vol.Schema(
+            {
+                vol.Optional("enabled", default=True): cv.boolean,
+                vol.Optional("items", default=lambda: list(DEFAULT_APPS)): [
+                    vol.Schema(
+                        {
+                            vol.Required("app"): cv.string,
+                            vol.Optional("keys", default=""): _keys,
+                        }
+                    )
+                ],
             }
         ),
         vol.Optional("doors", default=dict): vol.Schema(
@@ -108,6 +165,7 @@ SETTINGS_SCHEMA = vol.Schema(
                     )
                 ],
                 vol.Optional("ai_task", default=None): _optional_entity("ai_task"),
+                vol.Optional("ai_backup", default=None): _optional_entity("ai_task"),
                 vol.Optional("cooldown", default=3): _whole(0, 60),
             }
         ),

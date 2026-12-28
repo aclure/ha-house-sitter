@@ -33,6 +33,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     )
     websocket_api.async_register_command(hass, ws_subscribe)
     websocket_api.async_register_command(hass, ws_save)
+    websocket_api.async_register_command(hass, ws_try)
     return True
 
 
@@ -129,3 +130,22 @@ async def ws_save(
         connection.send_error(msg["id"], "invalid_format", str(err))
         return
     connection.send_result(msg["id"])
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {vol.Required("type"): "house_sitter/try", vol.Required("remote"): str}
+)
+@callback
+def ws_try(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Open the next thing on a TV now."""
+    engine = _engine(hass)
+    thing = engine.try_tv(msg["remote"]) if engine else None
+    if thing is None:
+        connection.send_error(msg["id"], "not_found", "Save this TV first")
+        return
+    connection.send_result(msg["id"], {"thing": thing})
