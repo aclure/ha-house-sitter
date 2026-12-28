@@ -2,6 +2,7 @@
   "domain": "house_sitter",
   "name": "House Sitter",
   "after_dependencies": ["ai_task", "camera", "lock", "person", "remote", "sun"],
+  "categories": ["security_safety"],
   "codeowners": ["@aclure"],
   "config_flow": true,
   "dependencies": ["frontend", "http", "panel_custom", "websocket_api"],
