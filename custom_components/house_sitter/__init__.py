@@ -46,11 +46,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: HouseSitterConfigEntry) 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     version = (await async_get_integration(hass, DOMAIN)).version
+    # The file time makes browsers fetch the page again when it changes.
+    page = Path(__file__).parent / "frontend" / "panel.js"
+    changed = int((await hass.async_add_executor_job(page.stat)).st_mtime)
     await panel_custom.async_register_panel(
         hass,
         frontend_url_path=PANEL_URL,
         webcomponent_name="house-sitter-panel",
-        module_url=f"{STATIC_URL}/panel.js?v={version}",
+        module_url=f"{STATIC_URL}/panel.js?v={version}-{changed}",
         sidebar_title="House Sitter",
         sidebar_icon="mdi:palm-tree",
         require_admin=True,

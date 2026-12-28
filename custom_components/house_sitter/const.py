@@ -153,6 +153,8 @@ SETTINGS_SCHEMA = vol.Schema(
         vol.Optional("cameras", default=dict): vol.Schema(
             {
                 vol.Optional("enabled", default=True): cv.boolean,
+                vol.Optional("all_cameras", default=False): cv.boolean,
+                vol.Optional("leave_out", default=list): cv.entities_domain("camera"),
                 vol.Optional("items", default=list): [
                     vol.Schema(
                         {

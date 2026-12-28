@@ -28,11 +28,13 @@ from homeassistant.helpers.event import (
     async_track_state_change_event,
     async_track_time_change,
 )
+from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 from homeassistant.util.location import distance as location_distance
 from homeassistant.util.unit_conversion import DistanceConverter
 
+from .cameras import all_cameras
 from .const import (
     DOMAIN,
     SETTINGS_SCHEMA,
@@ -86,6 +88,7 @@ class HouseSitterEngine:
         self._tries = 0
         self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, STORAGE_KEY)
         self._unsubs: list[Callable[[], None]] = []
+        self._unsub_start: Callable[[], None] | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._reset()
 
@@ -108,6 +111,12 @@ class HouseSitterEngine:
         self.settings = SETTINGS_SCHEMA(data.get("settings", {}))
         self.active = bool(data.get("active"))
         self.since = dt_util.parse_datetime(data.get("since") or "")
+        self._listen()
+        # Again when every camera is known.
+        self._unsub_start = async_at_started(self.hass, self._started)
+
+    @callback
+    def _started(self, hass: HomeAssistant) -> None:
         self._listen()
 
     async def _async_save(self) -> None:
@@ -141,6 +150,8 @@ class HouseSitterEngine:
     @callback
     def async_unload(self) -> None:
         """Stop everything."""
+        if self._unsub_start:
+            self._unsub_start()
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
@@ -158,8 +169,7 @@ class HouseSitterEngine:
         self._unsubs = [
             async_track_time_change(self.hass, self._async_minute, second=0)
         ]
-        cameras = self.settings["cameras"]["items"]
-        if sensors := {s for item in cameras for s in item["sensors"]}:
+        if sensors := {s for item in self.cameras() for s in item["sensors"]}:
             self._unsubs.append(
                 async_track_state_change_event(
                     self.hass, list(sensors), self._camera_sensor
@@ -177,6 +187,13 @@ class HouseSitterEngine:
             )
 
     # ---- small helpers ----------------------------------------------------
+
+    def cameras(self) -> list[dict[str, Any]]:
+        """The cameras to watch, each with its sensors."""
+        conf = self.settings["cameras"]
+        if conf["all_cameras"]:
+            return all_cameras(self.hass, conf["items"], conf["leave_out"])
+        return conf["items"]
 
     def _note(self, text: str) -> None:
         self.log.appendleft({"time": dt_util.utcnow().isoformat(), "text": text})
@@ -564,7 +581,7 @@ class HouseSitterEngine:
         if old.state != "off" or new.state != STATE_ON:
             return
         now = dt_util.utcnow()
-        for item in conf["items"]:
+        for item in self.cameras():
             if new.entity_id not in item["sensors"]:
                 continue
             last = self._camera_last.get(item["camera"])
