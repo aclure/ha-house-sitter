@@ -5,6 +5,28 @@ const num = (min, max, unit) => ({ number: { min, max, mode: "box", unit_of_meas
 const clock = { time: { no_second: true } };
 const byDay = (tv) => !tv.night_after;
 
+// The sensors of the same device: person detection if it works, otherwise motion.
+const cameraSensors = (hass, camera) => {
+  const device = hass.entities[camera]?.device_id;
+  if (!device) return [];
+  const all = Object.values(hass.entities).filter((entity) => entity.device_id === device && !entity.hidden && entity.entity_id.startsWith("binary_sensor.")).map((entity) => entity.entity_id);
+  const person = all.filter((id) => /person|human|people/.test(id));
+  if (person.some((id) => hass.states[id]?.state !== "unavailable")) return person;
+  return person.concat(all.filter((id) => ["motion", "occupancy"].includes(hass.states[id]?.attributes.device_class)));
+};
+// The cameras on the list and all others, each once although many have several streams.
+const allCameras = (hass, items) => {
+  const listed = items.filter((item) => item.camera);
+  const key = (id) => hass.entities[id]?.device_id || id;
+  const used = new Set(listed.map((item) => key(item.camera)));
+  const poor = (id) => /low|medium|sub|insecure|package/.test(id);
+  return [...listed, ...Object.keys(hass.states).filter((id) => id.startsWith("camera.") && !hass.entities[id]?.hidden)
+    .sort((a, b) => poor(a) - poor(b) || a.localeCompare(b))
+    .filter((id) => !used.has(key(id)) && used.add(key(id)))
+    .map((camera) => ({ camera, sensors: cameraSensors(hass, camera) }))];
+};
+const nameOf = (hass, id) => hass.states[id]?.attributes.friendly_name || id;
+
 const SECTIONS = [
   {
     key: "lights", icon: "mdi:lightbulb-group", title: "Lights",
@@ -93,7 +115,11 @@ const SECTIONS = [
   {
     key: "cameras", icon: "mdi:cctv", title: "Cameras",
     text: "Takes a picture when something moves and notifies you. With an AI, chosen above, you only hear about things worth checking.",
-    add: "Add a camera", main: "camera", fresh: { sensors: [], note: "" },
+    top: [
+      ["all_cameras", "All cameras", { boolean: {} }, "Watch every camera in Home Assistant that has a motion or person sensor"],
+      ["leave_out", "Check a camera to leave it out", (hass, panel) => ({ select: { multiple: true, mode: "list", options: allCameras(hass, panel._settings.cameras.items).map(({ camera }) => ({ value: camera, label: nameOf(hass, camera) })) } }), "", (conf) => conf.all_cameras],
+    ],
+    add: "Add a camera", main: "camera", fresh: { sensors: [], note: "" }, noList: (conf) => conf.all_cameras,
     item: [
       ["camera", "Camera", ent("camera")],
       ["sensors", "Its motion or person sensors", ent("binary_sensor", true)],
@@ -102,6 +128,12 @@ const SECTIONS = [
     form: [
       ["cooldown", "Wait between alerts from one camera", num(0, 60, "min")],
     ],
+    note(hass, conf) {
+      if (!conf.all_cameras) return "";
+      const out = new Set(conf.leave_out || []);
+      const blind = allCameras(hass, conf.items).filter((item) => !out.has(item.camera) && !item.sensors?.length).map((item) => nameOf(hass, item.camera));
+      return blind.length ? `No motion or person sensor was found for ${blind.join(", ")}. ${blind.length > 1 ? "They" : "It"} can't be watched. To choose a sensor yourself, turn All cameras off, add the camera and its sensor, and turn All cameras on again.` : "";
+    },
   },
   {
     key: "home", icon: "mdi:home-heart", title: "Welcome home",
@@ -268,6 +300,7 @@ class HouseSitterPanel extends HTMLElement {
       body.className = on ? "" : "off";
       this._changed();
     }, section.title);
+    if (section.top) body.append(this._form(section.top, conf));
     if (section.item) {
       const list = el("div");
       const draw = () => list.replaceChildren(...conf.items.map((item, index) => el("div", { className: "item" },
@@ -275,7 +308,11 @@ class HouseSitterPanel extends HTMLElement {
         ...(section.extra ? section.extra(this, item) : []),
         el("button", { className: "red", textContent: "Remove", onclick: () => { conf.items.splice(index, 1); draw(); this._changed(); } }))));
       draw();
-      body.append(list, el("button", { className: "add", textContent: section.add, onclick: () => { conf.items.push(copy(section.fresh)); draw(); this._changed(); } }));
+      const all = el("div", {}, list, el("button", { className: "add", textContent: section.add, onclick: () => { conf.items.push(copy(section.fresh)); draw(); this._changed(); } }));
+      const show = () => { all.hidden = !!section.noList?.(conf); };
+      show();
+      this._notes.push(show);
+      body.append(all);
     }
     if (section.form) body.append(this._form(section.form, conf));
     if (section.note) {
@@ -294,7 +331,7 @@ class HouseSitterPanel extends HTMLElement {
     const form = document.createElement("ha-form");
     form.hass = this._hass;
     const schema = () => fields.filter((field) => !field[4] || field[4](target))
-      .map(([name, , selector]) => ({ name, selector: typeof selector === "function" ? selector(this._hass) : selector }));
+      .map(([name, , selector]) => ({ name, selector: typeof selector === "function" ? selector(this._hass, this) : selector }));
     form.schema = schema();
     form.computeLabel = (field) => fields.find(([name]) => name === field.name)[1];
     form.computeHelper = (field) => fields.find(([name]) => name === field.name)[3];
@@ -326,6 +363,8 @@ class HouseSitterPanel extends HTMLElement {
     const settings = copy(this._settings);
     for (const section of SECTIONS) {
       if (!section.item) continue;
+      // A box that is not shown can't be filled in.
+      if (section.noList?.(settings[section.key])) settings[section.key].items = settings[section.key].items.filter((item) => item[section.main]);
       if (settings[section.key].items.some((item) => !item[section.main])) {
         this._error.textContent = `${section.title}: fill in the ${section.key === "tv" ? "TV" : section.main} or remove the empty box.`;
         return;
