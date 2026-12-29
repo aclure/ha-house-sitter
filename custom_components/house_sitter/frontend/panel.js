@@ -136,6 +136,37 @@ const SECTIONS = [
     },
   },
   {
+    key: "auto", icon: "mdi:home-export-outline", title: "Automatic start",
+    text: "Turns House Sitter on when everyone has been gone for a while or is far from home, in case you forget.",
+    form: [
+      ["people", "People", ent("person", true), "Choose everyone who lives here. It only starts when all of them are away"],
+      ["when", "Start", { select: { mode: "dropdown", options: [
+        { value: "either", label: "After a time or a distance, whichever comes first" },
+        { value: "both", label: "Only after both the time and the distance" },
+        { value: "time", label: "After a time" },
+        { value: "distance", label: "After a distance" },
+      ] } }],
+      ["hours", "Everyone gone for", num(1, 720, "h"), "", (conf) => conf.when !== "distance"],
+      ["distance", "Everyone farther from home than", (hass) => ({ number: { min: 1, max: 10000, mode: "box", unit_of_measurement: hass.config.unit_system.length } }), "Needs phones that share their location with Home Assistant", (conf) => conf.when !== "time"],
+    ],
+    note(hass, conf, panel) {
+      const { settings, active, away_since: away, auto_held: held } = panel._data;
+      const home = panel._settings.home, said = [];
+      if (!conf.enabled) return "";
+      if (!conf.people?.length) return "Choose at least one person, or it won't start.";
+      if (!home.enabled || !home.people?.length) said.push("It won't turn itself off again: turn on Welcome home below and choose people there.");
+      if (conf.when !== "time") {
+        const lost = conf.people.filter((id) => !["home", "unknown", "unavailable"].includes(hass.states[id]?.state) && hass.states[id]?.attributes.latitude === undefined);
+        if (lost.length) said.push(`No location for ${lost.map((id) => nameOf(hass, id)).join(", ")}, so the distance can't be used now.`);
+      }
+      if (settings.auto.enabled && !active && away) {
+        said.push(held ? "You turned House Sitter off while everyone is away. It won't start by itself until someone has been home."
+          : `Everyone has been away since ${new Date(away).toLocaleString(hass.locale?.language, { dateStyle: "medium", timeStyle: "short" })}.`);
+      }
+      return said.join(" ");
+    },
+  },
+  {
     key: "home", icon: "mdi:home-heart", title: "Welcome home",
     text: "Turns House Sitter off when all of these people are home.",
     form: [["people", "People", ent("person", true)]],
@@ -266,7 +297,7 @@ class HouseSitterPanel extends HTMLElement {
 
     const services = Object.keys(this._hass.services.notify || {}).filter((name) => !["send_message", "persistent_notification"].includes(name)).sort();
     const notify = el("section", {}, this._top("mdi:bell", "Notifications"),
-      el("p", { textContent: "Who hears about doors and cameras." }),
+      el("p", { textContent: "Who hears about doors, cameras and the automatic start." }),
       services.length ? this._form([["notify", "Send to", { select: { multiple: true, mode: "list", options: services } }]], this._settings)
         : el("p", { textContent: "No phone found yet. Install the Home Assistant app on your phone and sign in, then reload this page." }));
 
@@ -317,7 +348,7 @@ class HouseSitterPanel extends HTMLElement {
     if (section.form) body.append(this._form(section.form, conf));
     if (section.note) {
       const note = el("p");
-      const write = () => { note.textContent = section.note(this._hass, conf); };
+      const write = () => { note.textContent = section.note(this._hass, conf, this); };
       write();
       this._notes.push(write);
       body.append(note);
@@ -402,6 +433,7 @@ class HouseSitterPanel extends HTMLElement {
     const lang = this._hass.locale?.language;
     const at = (iso, style) => new Date(iso).toLocaleString(lang, style);
     this._power.checked = active;
+    for (const write of this._notes) write();
     this._state.textContent = active ? `On since ${at(since, { dateStyle: "medium", timeStyle: "short" })}` : "Off. Turn it on when you leave.";
     const rows = (title, items, style) => items.length ? [el("h3", { textContent: title }), el("ul", {}, ...items.map((row) =>
       el("li", {}, el("time", { textContent: at(row.time, style) }), el("span", { textContent: row.text }))))] : [];
