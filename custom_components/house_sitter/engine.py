@@ -50,6 +50,8 @@ LOCK_TIMEOUT = 90
 TV_WAKE_SECONDS = 15
 TV_WAKE_TIMEOUT = 45
 TV_NIGHT_GAP = timedelta(minutes=3)
+# One wrong position from a phone must not start House Sitter.
+FAR_FOR = timedelta(minutes=10)
 # These find something to play, so they are skipped once something plays.
 # Full names, such as DPAD_CENTER, are always pressed.
 FIND_KEYS = {
@@ -84,6 +86,11 @@ class HouseSitterEngine:
         self.active = False
         self.since: datetime | None = None
         self.log: deque[dict[str, str]] = deque(maxlen=50)
+        # When the last person on the automatic start list left.
+        self.away_since: datetime | None = None
+        # Turned off while everyone is away: wait until someone has been home.
+        self.auto_held = False
+        self._far_since: datetime | None = None
         self._seed = seed
         self._tries = 0
         self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, STORAGE_KEY)
@@ -111,6 +118,8 @@ class HouseSitterEngine:
         self.settings = SETTINGS_SCHEMA(data.get("settings", {}))
         self.active = bool(data.get("active"))
         self.since = dt_util.parse_datetime(data.get("since") or "")
+        self.away_since = dt_util.parse_datetime(data.get("away_since") or "")
+        self.auto_held = bool(data.get("auto_held"))
         self._listen()
         # Again when every camera is known.
         self._unsub_start = async_at_started(self.hass, self._started)
@@ -125,12 +134,18 @@ class HouseSitterEngine:
                 "settings": self.settings,
                 "active": self.active,
                 "since": self.since.isoformat() if self.since else None,
+                "away_since": self.away_since.isoformat() if self.away_since else None,
+                "auto_held": self.auto_held,
             }
         )
 
     async def async_set_settings(self, settings: dict[str, Any]) -> None:
         """Validate and save new settings. They apply at once."""
+        old_people = set(self.settings["auto"]["people"])
         self.settings = SETTINGS_SCHEMA(settings)
+        if set(self.settings["auto"]["people"]) != old_people:
+            self.away_since = self._far_since = None
+        self._track_away()
         await self._async_save()
         self._listen()
         async_dispatcher_send(self.hass, SIGNAL_UPDATE)
@@ -141,6 +156,11 @@ class HouseSitterEngine:
             return
         self.active = active
         self.since = dt_util.utcnow() if active else None
+        self.auto_held = (
+            not active
+            and self.settings["auto"]["enabled"]
+            and self.away_since is not None
+        )
         self._cancel_tasks()
         self._reset()
         self._note("House Sitter turned " + ("on" if active else "off") + why)
@@ -176,6 +196,7 @@ class HouseSitterEngine:
                 )
             )
         people = {
+            *self.settings["auto"]["people"],
             *self.settings["home"]["people"],
             *self.settings["arrival"]["people"],
         }
@@ -294,6 +315,10 @@ class HouseSitterEngine:
     # ---- every minute -----------------------------------------------------
 
     async def _async_minute(self, now: datetime) -> None:
+        self._track_away()
+        if not self.active and (why := self._auto_reason()):
+            await self.async_set_active(True, f": {why}")
+            self._run(self._notify(f"House Sitter turned itself on: {why}."))
         if not self.active:
             return
         now = dt_util.as_local(now)
@@ -644,8 +669,61 @@ class HouseSitterEngine:
     # ---- people -----------------------------------------------------------
 
     @callback
+    def _track_away(self) -> None:
+        """Keep track of since when everyone is away, and since when far away."""
+        conf = self.settings["auto"]
+        states = [self.hass.states.get(person) for person in conf["people"]]
+        before = self.away_since, self.auto_held
+        if not states or any(s and s.state == STATE_HOME for s in states):
+            self.away_since = self._far_since = None
+            self.auto_held = False
+        elif not self._all_away(states):
+            # Someone's place is unknown, for example after a restart.
+            self._far_since = None
+        else:
+            if self.away_since is None:
+                self.away_since = max(s.last_changed for s in states if s)
+            distances = [self._meters_away(s) for s in states if s]
+            limit = self._meters(conf["distance"])
+            if any(meters is None or meters <= limit for meters in distances):
+                self._far_since = None
+            elif self._far_since is None:
+                self._far_since = dt_util.utcnow()
+        if before != (self.away_since, self.auto_held):
+            self.hass.async_create_task(self._async_save())
+            async_dispatcher_send(self.hass, SIGNAL_UPDATE)
+
+    @staticmethod
+    def _all_away(states: list[Any]) -> bool:
+        return bool(states) and all(
+            s and s.state not in (STATE_HOME, STATE_UNAVAILABLE, STATE_UNKNOWN)
+            for s in states
+        )
+
+    def _auto_reason(self) -> str | None:
+        """Why House Sitter should turn itself on now, if it should."""
+        conf = self.settings["auto"]
+        if not conf["enabled"] or self.auto_held or self.away_since is None:
+            return None
+        if not self._all_away([self.hass.states.get(p) for p in conf["people"]]):
+            return None
+        now, when = dt_util.utcnow(), conf["when"]
+        hours, unit = conf["hours"], self.hass.config.units.length_unit
+        reasons = []
+        long = now - self.away_since >= timedelta(hours=hours)
+        far = self._far_since is not None and now - self._far_since >= FAR_FOR
+        if long and when != "distance":
+            reasons.append(f"away for {hours} hour{'s' if hours > 1 else ''}")
+        if far and when != "time":
+            reasons.append(f"more than {conf['distance']:g} {unit} from home")
+        if not reasons or (when == "both" and len(reasons) < 2):
+            return None
+        return "everyone is " + " and ".join(reasons)
+
+    @callback
     def _person_changed(self, event: Event) -> None:
         old, new = event.data["old_state"], event.data["new_state"]
+        self._track_away()
         if not old or not new:
             return
         home, arrival = self.settings["home"], self.settings["arrival"]
@@ -674,20 +752,23 @@ class HouseSitterEngine:
     def _near(self, state: Any) -> bool:
         if state.state == STATE_HOME:
             return True
+        meters = self._meters_away(state)
+        limit = self._meters(self.settings["arrival"]["distance"])
+        return meters is not None and meters <= limit
+
+    def _meters_away(self, state: Any) -> float | None:
+        """How far from home someone is, if their phone shares its location."""
         if state.attributes.get("latitude") is None:
-            return False
-        config = self.hass.config
-        meters = location_distance(
-            config.latitude,
-            config.longitude,
+            return None
+        return location_distance(
+            self.hass.config.latitude,
+            self.hass.config.longitude,
             state.attributes.get("latitude"),
             state.attributes.get("longitude"),
         )
-        if meters is None:
-            return False
-        limit = DistanceConverter.convert(
-            self.settings["arrival"]["distance"],
-            config.units.length_unit,
-            UnitOfLength.METERS,
+
+    def _meters(self, distance: float) -> float:
+        """Turn a distance from the settings page into meters."""
+        return DistanceConverter.convert(
+            distance, self.hass.config.units.length_unit, UnitOfLength.METERS
         )
-        return meters <= limit

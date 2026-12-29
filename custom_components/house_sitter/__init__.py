@@ -99,6 +99,8 @@ def ws_subscribe(
                         "settings": engine.settings,
                         "active": engine.active,
                         "since": engine.since,
+                        "away_since": engine.away_since,
+                        "auto_held": engine.auto_held,
                         "plan": engine.plan(),
                         "log": list(engine.log),
                     },

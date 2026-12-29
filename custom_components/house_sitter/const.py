@@ -171,6 +171,19 @@ SETTINGS_SCHEMA = vol.Schema(
                 vol.Optional("cooldown", default=3): _whole(0, 60),
             }
         ),
+        vol.Optional("auto", default=dict): vol.Schema(
+            {
+                vol.Optional("enabled", default=False): cv.boolean,
+                vol.Optional("people", default=list): cv.entities_domain("person"),
+                vol.Optional("when", default="either"): vol.In(
+                    ["time", "distance", "either", "both"]
+                ),
+                vol.Optional("hours", default=24): _whole(1, 720),
+                vol.Optional("distance", default=100): vol.All(
+                    vol.Coerce(float), vol.Range(min=1, max=10000)
+                ),
+            }
+        ),
         vol.Optional("home", default=dict): vol.Schema(
             {
                 vol.Optional("enabled", default=True): cv.boolean,
