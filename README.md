@@ -14,6 +14,7 @@ Makes an empty house look lived in, and keeps an eye on it while you are away. E
 | **TVs** | A TV comes on in the morning, changes to something else during the day and goes off at night. Another TV, such as one in a bedroom, can take over and stay on until morning. |
 | **Doors** | Doors are locked when you leave, and again whenever one is left unlocked. A door that is standing open is left alone. |
 | **Cameras** | When something moves you get a picture. With an AI, you only hear about things worth checking. |
+| **Automatic start** | Optional. Turns itself on when everyone has been gone for some hours, or is far from home. |
 | **Welcome home** | Turns itself off when everyone is home. |
 | **Arrival lights** | After dark, lights come on when someone gets close to home. This one works even when House Sitter is off. |
 
@@ -48,9 +49,25 @@ The Marketplace is HACS, now built into Home Assistant.
 1. Open **House Sitter** in the left menu.
 2. Choose your lights, TVs, doors, cameras and people. Under **Cameras**, turn on **All cameras** to watch every camera with its own motion or person sensor, and check the ones to leave out. Or leave it off and add cameras one at a time.
 3. Press **Save**.
-4. Turn on the switch at the top when you leave.
+4. Turn on the switch at the top when you leave, or let the [automatic start](#start-by-itself) do it.
 
 The page shows today's times and what has happened recently. For dashboards and automations, use the entity `switch.house_sitter`.
+
+## Start by itself
+
+Turn on **Automatic start** on the page if you want House Sitter to come on when you forget. It is off at first.
+
+1. Under **People**, choose everyone who lives in the house. It only starts when **all** of them are away.
+2. Under **Start**, choose a time, a distance, whichever comes first, or only both together.
+3. Set the hours, the distance from home, or both. It starts out at 24 hours or 100 miles (or kilometers, as set in Home Assistant).
+4. Under **Welcome home**, choose the same people, so House Sitter turns itself off when you are back.
+5. Press **Save**. Under **Notifications**, choose who gets a message when it starts.
+
+- Each person needs a phone or another tracker in Home Assistant, set under **Settings > People**. The distance also needs the location turned on in the Home Assistant app on each phone.
+- Everyone must be far away for 10 minutes before it starts, so one wrong position doesn't set it off.
+- If you turn House Sitter off while everyone is away, it stays off until someone has been home.
+- If Home Assistant doesn't know where someone is, it doesn't start.
+- Guests and children without a phone aren't seen. Leave it off, or turn House Sitter off, when someone stays behind.
 
 ## Add a Google TV
 
