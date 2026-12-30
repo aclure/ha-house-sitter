@@ -28,17 +28,17 @@ You need Home Assistant 2025.8 or newer.
 
 The Marketplace is HACS, now built into Home Assistant.
 
-1. Go to **Settings > Marketplace** and choose **Add from link**. If you don't see Marketplace in Settings, use the HACS steps below.
-2. Paste `https://github.com/aclure/ha-house-sitter` and choose **Add**. The first time, Home Assistant asks you to connect a GitHub account: it shows a code to enter on GitHub.
-3. Open **House Sitter** in the list and choose **Install**.
-4. Choose **Restart Home Assistant**.
+1. Go to **Settings > Marketplace** and search for **House Sitter**. If you don't see Marketplace in Settings, use the HACS steps below. The first time, Home Assistant asks you to connect a GitHub account: it shows a code to enter on GitHub.
+2. Open **House Sitter** and choose **Install**.
+3. Choose **Restart Home Assistant**.
 
 **With HACS** (older Home Assistant)
 
-1. Open HACS, then the three-dot menu, then **Custom repositories**.
-2. Paste `https://github.com/aclure/ha-house-sitter`, choose the type **Integration**, and add it.
-3. Find **House Sitter** and download it.
-4. Restart Home Assistant.
+1. Open HACS and search for **House Sitter**.
+2. Open it and choose **Download**.
+3. Restart Home Assistant.
+
+**If the search doesn't find it**, add it by link: `https://github.com/aclure/ha-house-sitter`. In the Marketplace, choose **Add from link**. In HACS, open the three-dot menu, choose **Custom repositories** and pick the type **Integration**. Then carry on from step 2.
 
 **By hand:** copy the folder `custom_components/house_sitter` into the `custom_components` folder next to your `configuration.yaml`, then restart Home Assistant.
 
